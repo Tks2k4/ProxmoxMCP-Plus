@@ -32,6 +32,13 @@ from proxmox_mcp.security.resources import validate_segment
 from proxmoxer.core import ResourceException
 
 
+# Disk buses whose size can be changed with PUT .../resize. Mirrors the device grammar used by
+# vm_media in guest_config.py, minus netN (not a disk) and the non-disk pseudo-volumes.
+_RESIZABLE_DISK_RE = re.compile(
+    r"(?:scsi(?:[0-9]|[12][0-9]|30)|virtio(?:[0-9]|1[0-5])|sata[0-5]|ide[0-3])"
+)
+
+
 def _as_dict(maybe: Any) -> Dict:
     """Return dict; unwrap {'data': dict}; else {}."""
     if isinstance(maybe, dict):
@@ -1438,3 +1445,194 @@ VM {vmid} ({vm_name}) is being deleted from node {node}"""
             raise e
         except Exception as e:
             self._handle_error(f"delete VM {vmid}", e)
+
+    def update_vm_resources(
+        self,
+        node: str,
+        vmid: str,
+        cores: Optional[int] = None,
+        memory: Optional[int] = None,
+        balloon: Optional[int] = None,
+        disk_gb: Optional[int] = None,
+        disk: str = "scsi0",
+        approval_token: Optional[str] = None,
+    ) -> List[Content]:
+        """Update CPU, memory, balloon, and/or disk resources for a QEMU VM.
+
+        Parameters:
+            node: Proxmox node name.
+            vmid: VM ID as a string.
+            cores: New CPU core count.
+            memory: New memory size in MB.
+            balloon: Balloon driver target RAM in MiB (0 to disable).
+            disk_gb: Additional disk size in GiB to add.
+            disk: Disk identifier to resize (default 'scsi0').
+        """
+        if cores is None and memory is None and balloon is None and disk_gb is None:
+            raise ValueError(
+                "At least one of cores, memory, balloon, or disk_gb must be provided"
+            )
+
+        # --- Input validation (before any API call) ---
+        if cores is not None and cores < 1:
+            raise ValueError("cores must be at least 1")
+        if memory is not None and memory < 64:
+            raise ValueError("memory must be at least 64 MiB")
+        if balloon is not None and balloon < 0:
+            raise ValueError("balloon must be 0 (disable ballooning) or a positive MiB target")
+        if disk_gb is not None:
+            if disk_gb < 1:
+                raise ValueError(
+                    "disk_gb must be at least 1; resizes are additive increments in GiB"
+                )
+            if not _RESIZABLE_DISK_RE.fullmatch(disk):
+                raise ValueError(
+                    f"disk must be a resizable QEMU disk bus, got {disk!r}: "
+                    "scsi0-scsi30, virtio0-virtio15, sata0-sata5 or ide0-ide3. "
+                    "efidisk0 and tpmstate0 cannot be resized."
+                )
+
+        def _hotplug_features(raw: Any) -> set[str]:
+            """Hotplug features for a VM config value.
+
+            Proxmox defaults: unset or "1" means disk,network,usb (so cpu and memory are OFF
+            unless listed), and "0" means no hotplug at all.
+            """
+            value = "" if raw is None else str(raw).strip()
+            if value == "0":
+                return set()
+            if value in {"", "1"}:
+                value = "disk,network,usb"
+            return {f.strip() for f in value.split(",") if f.strip()}
+
+        try:
+            # Get current VM state
+            vm_status = self.proxmox.nodes(node).qemu(vmid).status.current.get()
+            vm_config = _as_dict(self.proxmox.nodes(node).qemu(vmid).config.get())
+        except Exception as e:
+            if "does not exist" in str(e).lower() or "not found" in str(e).lower():
+                raise ValueError(f"VM {vmid} not found on node {node}")
+            self._handle_error(f"lookup VM {vmid}", e)
+
+        vm_name = vm_status.get("name", f"VM-{vmid}")
+        is_running = vm_status.get("status") == "running"
+
+        # Proxmox requires balloon <= memory when ballooning is enabled. Compare against the
+        # requested memory, or the VM's current memory when only balloon is being set.
+        if balloon is not None and balloon > 0:
+            effective_memory = memory
+            if effective_memory is None:
+                try:
+                    effective_memory = int(str(vm_config.get("memory")))
+                except (TypeError, ValueError):
+                    effective_memory = None
+            if effective_memory is not None and balloon > effective_memory:
+                raise ValueError(
+                    f"balloon ({balloon} MiB) cannot exceed memory ({effective_memory} MiB); "
+                    "raise memory in the same call or lower the balloon target"
+                )
+
+        # Build result sections
+        changes: list[str] = []
+        warnings: list[str] = []
+
+        # --- Config changes (cores, memory, balloon) ---
+        update_params: dict[str, Any] = {}
+
+        if cores is not None:
+            update_params["cores"] = cores
+            changes.append(f"cores={cores}")
+
+        if memory is not None:
+            update_params["memory"] = str(memory)
+            changes.append(f"memory={memory}MiB")
+
+        if balloon is not None:
+            update_params["balloon"] = balloon
+            if balloon == 0:
+                changes.append("balloon=disabled")
+            else:
+                changes.append(f"balloon={balloon}MiB")
+
+        if update_params:
+            # Hotplug check for running VMs. cpu/memory are only hotpluggable when explicitly
+            # named in `hotplug`; unset and "1" mean disk,network,usb only, "0" means none.
+            if is_running and (cores is not None or memory is not None):
+                features = _hotplug_features(vm_config.get("hotplug"))
+                missing = []
+                if cores is not None and "cpu" not in features:
+                    missing.append("cpu")
+                if memory is not None and "memory" not in features:
+                    missing.append("memory")
+                if missing:
+                    raw_hotplug = vm_config.get("hotplug")
+                    shown = "unset" if raw_hotplug is None else repr(str(raw_hotplug))
+                    warnings.append(
+                        f"VM is running but hotplug is {shown}, which does not include "
+                        f"{', '.join(missing)}. The config is saved but only takes effect "
+                        "after the next shutdown/start."
+                    )
+
+            try:
+                self.proxmox.nodes(node).qemu(vmid).config.put(**update_params)
+            except Exception as e:
+                self._handle_error(f"update VM {vmid} config", e)
+
+        # --- Disk resize ---
+        resize_upid: Any = None
+        resize_job: Optional[Dict[str, Any]] = None
+        if disk_gb is not None:
+            try:
+                size_str = f"+{disk_gb}G"
+                # PUT, not POST: some Proxmox versions reject POST on this endpoint.
+                resize_upid = self.proxmox.nodes(node).qemu(vmid).resize.put(
+                    disk=disk, size=size_str
+                )
+                # Storage resizes can run long enough to matter; register the UPID so callers
+                # can follow it with get_job / poll_job, as update_container_resources does.
+                resize_job = self._register_background_job(
+                    tool_name="update_vm_resources",
+                    summary=f"Resize VM {vmid} {disk} {size_str}",
+                    node=node,
+                    upid=resize_upid,
+                    metadata={"vmid": vmid, "disk": disk, "increment": size_str},
+                )
+                changes.append(f"{disk}+={disk_gb}G")
+                warnings.append(
+                    "Disk resize only increases the virtual disk. You must extend the "
+                    "partition and filesystem inside the VM to use the new space "
+                    f"(e.g. growpart, resize2fs, or xfs_growfs on {disk})."
+                )
+            except Exception as e:
+                self._handle_error(f"resize VM {vmid} disk", e)
+
+        # --- Build response ---
+        lines = [f"VM {vmid} ({vm_name}) resources updated on {node}", ""]
+        # The guard at the top of the method rejects a call with no resources, so at least one
+        # change is always collected here and there is no empty-changes branch to test.
+        lines.append("Changes:")
+        for c in changes:
+            lines.append(f"  - {c}")
+
+        if warnings:
+            lines.append("")
+            lines.append("Warnings:")
+            for w in warnings:
+                lines.append(f"  - {w}")
+
+        if is_running and (cores is not None or memory is not None) and not any(
+            "hotplug" in w for w in warnings
+        ):
+            lines.append("")
+            lines.append(
+                "Note: cpu/memory are listed in hotplug on this VM, so the change may "
+                "take effect without a reboot."
+            )
+
+        if resize_upid:
+            lines.append("")
+            lines.append(f"Resize task: {resize_upid}")
+            if resize_job:
+                lines.append(f"Job: {resize_job.get('job_id')} (follow it with poll_job)")
+
+        return [Content(type="text", text="\n".join(lines))]
